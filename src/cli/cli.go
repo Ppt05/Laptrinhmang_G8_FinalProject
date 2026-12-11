@@ -18,6 +18,7 @@ import (
 	"github.com/schollz/croc/v11/src/codephrase"
 	"github.com/schollz/croc/v11/src/comm"
 	"github.com/schollz/croc/v11/src/croc"
+	"github.com/schollz/croc/v11/src/crypt"
 	log "github.com/schollz/croc/v11/src/logger"
 	"github.com/schollz/croc/v11/src/models"
 	"github.com/schollz/croc/v11/src/publicrelay"
@@ -100,6 +101,8 @@ func newApp() *cli.App {
 				&cli.BoolFlag{Name: "letters", Usage: "generate three groups of eight random lowercase letters when no code is supplied"},
 				&cli.StringFlag{Name: "transport", Value: string(croc.TransportAuto), Usage: "sender file data transport (auto, derp, relay)"},
 				&cli.StringFlag{Name: "hash", Value: "xxhash", Usage: "hash algorithm (xxhash, imohash, md5, highway)"},
+				&cli.StringFlag{Name: "cipher", Value: crypt.DefaultCipher, Usage: "file data cipher (" + strings.Join(crypt.AvailableCiphers(), ", ") + ")", EnvVars: []string{"CROC_CIPHER"}},
+				&cli.StringFlag{Name: "rsa-pub", Usage: "recipient's RSA public key (PEM) for --cipher rsa"},
 				&cli.StringFlag{Name: "text", Aliases: []string{"t"}, Usage: "send some text"},
 				&cli.BoolFlag{Name: "no-local", Usage: "disable local relay when sending"},
 				&cli.BoolFlag{Name: "no-multi", Usage: "disable multiplexing"},
@@ -129,6 +132,17 @@ func newApp() *cli.App {
 			),
 			HelpName: "croc store",
 			Action:   send,
+		},
+		{
+			Name:        "rsa-keygen",
+			Usage:       "generate an RSA key pair for --cipher rsa",
+			ArgsUsage:   "[name]",
+			Description: "writes <name>.pem (keep it secret) and <name>.pub.pem (give it to the sender)",
+			Flags: []cli.Flag{
+				&cli.IntFlag{Name: "bits", Value: 3072, Usage: "RSA key size (2048, 3072, 4096)"},
+			},
+			HelpName: "croc rsa-keygen",
+			Action:   rsaKeygen,
 		},
 		{
 			Name:        "ssh",
@@ -203,6 +217,8 @@ func newApp() *cli.App {
 		&cli.BoolFlag{Name: "yes", Usage: "automatically agree to file prompts; SAS comparison still requires approval"},
 		&cli.BoolFlag{Name: "stdout", Usage: "redirect file to stdout"},
 		&cli.BoolFlag{Name: "no-compress", Usage: "disable compression"},
+		&cli.StringFlag{Name: "rsa-key", Usage: "your RSA private key (PEM) to receive a --cipher rsa transfer"},
+		&cli.BoolFlag{Name: "require-encryption", Usage: "refuse transfers whose sender chose cipher none or xor-demo", EnvVars: []string{"CROC_REQUIRE_ENCRYPTION"}},
 		&cli.BoolFlag{Name: "ask", Usage: "make sure sender and recipient are prompted"},
 		&cli.BoolFlag{Name: "confirm", Usage: "require both users to compare two verification words before transfer"},
 		&cli.BoolFlag{Name: "local", Usage: "force to use only local connections"},
@@ -645,6 +661,9 @@ func send(c *cli.Context) (err error) {
 		return errors.New("--transport must be auto for stored transfers")
 	}
 	if stored {
+		if c.IsSet("cipher") || c.IsSet("rsa-pub") {
+			return errors.New("--cipher and --rsa-pub apply to live transfers and cannot be combined with --store")
+		}
 		if c.Bool("letters") {
 			return errors.New("--letters applies to live-transfer codes and cannot be combined with --store")
 		}
@@ -715,6 +734,8 @@ func send(c *cli.Context) (err error) {
 		ExtendedClipboard: c.Bool("extended-clipboard"),
 		NoUpdateCheck:     c.Bool("no-update-check"),
 		Transport:         transport,
+		Cipher:            c.String("cipher"),
+		RSAPublicKeyFile:  absPath(c.String("rsa-pub")),
 	}
 	if crocOptions.RelayAddress != models.DEFAULT_RELAY {
 		crocOptions.RelayAddress6 = ""
@@ -742,6 +763,10 @@ func send(c *cli.Context) (err error) {
 		return errors.New("--transport derp cannot be combined with --qrcode")
 	}
 	writeTailcatRelayFallbackWarning(os.Stderr, crocOptions.Quiet, downgradedTransport)
+	if err = croc.ValidateCipherOptions(&crocOptions); err != nil {
+		return err
+	}
+	writeCipherWarning(os.Stderr, crocOptions.Cipher)
 	publicRelayMode := usesPublicRelay(c, crocOptions)
 
 	var fnames []string
@@ -1086,6 +1111,8 @@ func receive(c *cli.Context) (err error) {
 		ExtendedClipboard: c.Bool("extended-clipboard"),
 		NoUpdateCheck:     c.Bool("no-update-check"),
 		Transport:         croc.TransportAuto,
+		RSAPrivateKeyFile: absPath(c.String("rsa-key")),
+		RequireEncryption: c.Bool("require-encryption"),
 	}
 	if crocOptions.RelayAddress != models.DEFAULT_RELAY {
 		crocOptions.RelayAddress6 = ""
@@ -1138,6 +1165,9 @@ Run croc with no argument and paste the link at the prompt, or use:
 			return
 		}
 		applyRememberedReceiveOptions(c, &crocOptions, rememberedOptions)
+	}
+	if err = croc.ValidateCipherOptions(&crocOptions); err != nil {
+		return err
 	}
 	publicRelayMode := usesPublicRelay(c, crocOptions)
 
@@ -1351,4 +1381,39 @@ func relay(c *cli.Context) (err error) {
 		tcp.WithRoomPairedCallback(roomPaired),
 		tcp.WithRoomProtocolCallback(roomProtocol),
 	)
+}
+
+// absPath resolves a key path before croc changes directory with --out.
+func absPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	if a, err := filepath.Abs(p); err == nil {
+		return a
+	}
+	return p
+}
+
+// writeCipherWarning tells the sender when file contents will not be protected.
+func writeCipherWarning(w *os.File, cipherName string) {
+	if !crypt.IsInsecureCipher(cipherName) {
+		return
+	}
+	output, colorEnabled := termui.Output(w)
+	fmt.Fprintf(output, "%s cipher %q does NOT protect file contents on the network. The recipient will be asked to confirm.\n",
+		termui.Warning("WARNING:", colorEnabled), cipherName)
+}
+
+func rsaKeygen(c *cli.Context) error {
+	name := c.Args().First()
+	if name == "" {
+		name = "croc-rsa"
+	}
+	privPath, pubPath, err := crypt.GenerateRSAKeyFiles(name, c.Int("bits"))
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Private key (keep secret, use with --rsa-key): %s\n", privPath)
+	fmt.Printf("Public key  (give to the sender, use with --rsa-pub): %s\n", pubPath)
+	return nil
 }

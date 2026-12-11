@@ -43,6 +43,8 @@ type fileInfoManifestHeader struct {
 	SendingText        bool           `json:"st"`
 	NoCompress         bool           `json:"nc"`
 	HashAlgorithm      string         `json:"ha"`
+	Cipher             string         `json:"ci,omitempty"`
+	WrappedKey         []byte         `json:"wk,omitempty"`
 	ReconnectVersion   int            `json:"rv"`
 	NextReconnectRoom  string         `json:"nr,omitempty"`
 	Features           []string       `json:"f,omitempty"`
@@ -73,6 +75,8 @@ func fileInfoManifestHeaderFromSenderInfo(info SenderInfo) fileInfoManifestHeade
 		SendingText:        info.SendingText,
 		NoCompress:         info.NoCompress,
 		HashAlgorithm:      info.HashAlgorithm,
+		Cipher:             info.Cipher,
+		WrappedKey:         info.WrappedKey,
 		ReconnectVersion:   info.ReconnectVersion,
 		NextReconnectRoom:  info.NextReconnectRoom,
 		Features:           info.Features,
@@ -91,6 +95,8 @@ func (h fileInfoManifestHeader) senderInfo(files, emptyFolders []FileInfo) Sende
 		SendingText:            h.SendingText,
 		NoCompress:             h.NoCompress,
 		HashAlgorithm:          h.HashAlgorithm,
+		Cipher:                 h.Cipher,
+		WrappedKey:             h.WrappedKey,
 		ReconnectVersion:       h.ReconnectVersion,
 		NextReconnectRoom:      h.NextReconnectRoom,
 		Features:               h.Features,

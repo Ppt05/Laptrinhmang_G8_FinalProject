@@ -98,31 +98,37 @@ func Debug(debug bool) {
 
 // Options specifies user specific options
 type Options struct {
-	IsSender          bool
-	SharedSecret      string
-	RoomName          string
-	Debug             bool
-	RelayAddress      string
-	RelayAddress6     string
-	PublicRelay       bool
-	RelayPorts        []string
-	RelayPassword     string
-	WebOrigin         string `json:"-"`
-	Stdout            bool
-	NoPrompt          bool
-	NoMultiplexing    bool
-	DisableLocal      bool
-	OnlyLocal         bool
-	IgnoreStdin       bool
-	Ask               bool
-	Confirm           bool
-	SendingText       bool
-	NoCompress        bool
-	IP                string
-	Overwrite         bool
-	Rename            bool
-	Curve             string
-	HashAlgorithm     string
+	IsSender       bool
+	SharedSecret   string
+	RoomName       string
+	Debug          bool
+	RelayAddress   string
+	RelayAddress6  string
+	PublicRelay    bool
+	RelayPorts     []string
+	RelayPassword  string
+	WebOrigin      string `json:"-"`
+	Stdout         bool
+	NoPrompt       bool
+	NoMultiplexing bool
+	DisableLocal   bool
+	OnlyLocal      bool
+	IgnoreStdin    bool
+	Ask            bool
+	Confirm        bool
+	SendingText    bool
+	NoCompress     bool
+	IP             string
+	Overwrite      bool
+	Rename         bool
+	Curve          string
+	HashAlgorithm  string
+	// Cipher selects the file-data cipher (sender only), see crypt.AvailableCiphers.
+	Cipher            string `json:",omitempty"`
+	RSAPublicKeyFile  string `json:",omitempty"`
+	RSAPrivateKeyFile string `json:",omitempty"`
+	// RequireEncryption makes the recipient refuse "none" and "xor-demo".
+	RequireEncryption bool `json:",omitempty"`
 	ThrottleUpload    string
 	ZipFolder         bool
 	TestFlag          bool
@@ -249,6 +255,8 @@ type Client struct {
 	TotalChunksTransferred int
 	limiter                *rate.Limiter
 	dataAEAD               cipher.AEAD
+	dataCipher             string
+	peerSelectableCipher   bool
 
 	// tcp connections
 	connectionsMu              sync.RWMutex
@@ -393,6 +401,8 @@ type SenderInfo struct {
 	SendingText            bool
 	NoCompress             bool
 	HashAlgorithm          string
+	Cipher                 string `json:",omitempty"`
+	WrappedKey             []byte `json:",omitempty"`
 	ReconnectVersion       int
 	NextReconnectRoom      string
 	Features               []string `json:",omitempty"`
@@ -791,6 +801,7 @@ func (c *Client) resetForReconnectAttempt(attempt int) error {
 	c.resetLifecycle()
 	c.Key = nil
 	c.dataAEAD = nil
+	c.dataCipher = ""
 	c.pakeInitiator = nil
 	c.pakeResponder = nil
 	c.pakeCurve = ""
@@ -803,6 +814,7 @@ func (c *Client) resetForReconnectAttempt(attempt int) error {
 	c.peerInlineMetadata = false
 	c.peerProgressiveHash = false
 	c.peerChunkedFileInfo = false
+	c.peerSelectableCipher = false
 	c.peerStagedTransport = false
 	c.peerImplicitTailcatReady = false
 	c.retainCompletedReceiveIdentities()
@@ -2691,6 +2703,15 @@ func (c *Client) processSenderInfo(senderInfo SenderInfo) (done bool, err error)
 	if err != nil {
 		return true, err
 	}
+	if err = c.installReceiverDataCipher(senderInfo); err != nil {
+		if conn := c.connection(0); conn != nil {
+			_ = message.Send(conn, c.Key, message.Message{
+				Type:    message.TypeError,
+				Message: "refusing files: " + err.Error(),
+			})
+		}
+		return true, err
+	}
 	c.peerReconnectVersion = senderInfo.ReconnectVersion
 	if c.peerInlineMetadata {
 		c.ExternalIPConnected = preferredPeerIP(c.ExternalIPConnected, senderInfo.ExternalIP)
@@ -2776,6 +2797,16 @@ func (c *Client) processSenderInfo(senderInfo SenderInfo) (done bool, err error)
 		displayName = ""
 	}
 	required := !c.Options.NoPrompt || c.Options.Ask || senderInfo.Ask
+	if crypt.IsInsecureCipher(c.dataCipher) {
+		// never accept unprotected data silently, even with --yes
+		required = true
+		output, colorEnabled := termui.Output(os.Stderr)
+		fmt.Fprintf(output, "\r%s the sender chose cipher %q: file contents are NOT protected on the network.\n",
+			termui.Warning("WARNING:", colorEnabled), c.dataCipher)
+	} else if c.dataCipher != "" && c.dataCipher != crypt.DefaultCipher && !c.Options.Quiet {
+		output, _ := termui.Output(os.Stderr)
+		fmt.Fprintf(output, "\rData cipher: %s\n", c.dataCipher)
+	}
 	if required {
 		output, colorEnabled := termui.Output(os.Stderr)
 		if displayName != "" {
@@ -2905,6 +2936,7 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
 	c.peerInlineMetadata = supportsFeature(m.Features, inlinePeerMetadataFeature)
 	c.peerProgressiveHash = supportsFeature(m.Features, progressiveFileHashFeature)
 	c.peerChunkedFileInfo = supportsFeature(m.Features, chunkedFileInfoFeature)
+	c.peerSelectableCipher = supportsFeature(m.Features, selectableCipherFeature)
 	c.peerStagedTransport = supportsFeature(m.Features, stagedTransportFeature)
 	c.peerImplicitTailcatReady = supportsFeature(m.Features, implicitTailcatReadyFeature)
 	c.bundles.peerHandshake = supportsFeature(m.Features, bundle.Feature)
@@ -3368,6 +3400,10 @@ func (c *Client) updateIfSenderChannelSecured() (err error) {
 		if err := c.finalizeHashNegotiation(); err != nil {
 			return err
 		}
+		cipherName, wrappedKey, cipherErr := c.installSenderDataCipher()
+		if cipherErr != nil {
+			return cipherErr
+		}
 		machID, _ := machineid.ID()
 		nextReconnectRoom := ""
 		externalIP := ""
@@ -3391,6 +3427,8 @@ func (c *Client) updateIfSenderChannelSecured() (err error) {
 			SendingText:            c.Options.SendingText,
 			NoCompress:             c.Options.NoCompress,
 			HashAlgorithm:          c.Options.HashAlgorithm,
+			Cipher:                 cipherName,
+			WrappedKey:             wrappedKey,
 			ReconnectVersion:       c.reconnectVersion,
 			NextReconnectRoom:      nextReconnectRoom,
 			Features:               c.senderManifestFeatures(),
